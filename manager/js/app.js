@@ -211,11 +211,6 @@
         <div class="full" style="border-top:1px solid var(--line);margin:6px 0 0"></div>
         <div class="full" style="font-size:12px;color:var(--muted)">앱 내부 정보 (시트에는 저장되지 않음)</div>` + dlgFields.innerHTML;
     }
-    // Members: the month's lesson dates from the coaches' schedule grids (N월S), at the top.
-    if (col === 'customers' && !isNew && !isLead(rec) && !isClub(rec)) {
-      dlgFields.insertAdjacentHTML('afterbegin', '<div class="full" id="att-box"></div>');
-      drawAttendance(rec, state.rosterMonth || today().slice(0, 7));
-    }
     dlgState.prevNext = rec.nextFollowUp || '';
     dlg.showModal();
   }
@@ -1126,7 +1121,7 @@
       } catch (err) { errors.push(`${t.coach} ${t.tab}: ${err.message || err}`); }
     }));
     rosterCache[month] = { loading: false, rows, errors };
-    if (state.view === 'customers' && (state.rosterMonth === month || state.rosterMonth === ymAdd(month, 1))) render();
+    if (state.view === 'revenue' || state.view === 'customers' && (state.rosterMonth === month || state.rosterMonth === ymAdd(month, 1))) render();
   }
   // ---------- 이탈 회원: who was on last month's books and is on none this month ----------
   // Same rule and key as dropout_ in Months.gs (club-wide, personKey_), so the list matches the
@@ -1859,6 +1854,177 @@
     </div>`;
   }
 
+  // ---------- 이번 달 매출 예측 (Revenue view, owner's ask 2026-12-01) ----------
+  // 개인매출 is cash in: the 결제 금액 of the packages registered that month (checked: every
+  // book tab's 개인매출 equals its rows' 결제 금액 summed by 등록일자). So the month is forecast as
+  //   이미 결제 — rows of this month's tab with 등록일자 in the month,
+  // + 재등록 예상 — each member's paid balance (잔여 세션) against the lessons still ahead this
+  //   month: their bookings in the N월S grid from today and, past the last date that coach has
+  //   booked, their pace over the last FC_PACE_WEEKS weeks. Whoever reaches 0 this month (or is
+  //   at 0 and still coming, or has an unpaid package row) is expected to pay their latest
+  //   package's 결제 금액 again, weighted by the 재등록률 chip,
+  // + 신규 예상 — the 6-month average of 신규매출 from the books, less 신규 already paid.
+  // This month's tab = the synced roster (the member sources follow the current tab); members
+  // the new tab has not listed yet are taken from last month's tab (read live, loadRoster).
+  const FC_PACE_WEEKS = 6, FC_ACTIVE_DAYS = 42;
+  const fcLoaded = {};
+  function forecastData(coach) {
+    const t = ymd(new Date()), month = t.slice(0, 7), prev = ymAdd(month, -1); // local day: today() is UTC
+    const monthEnd = `${month}-${String(new Date(+month.slice(0, 4), +month.slice(5, 7), 0).getDate()).padStart(2, '0')}`;
+    const money = (v) => Number(String(v ?? '').replace(/[^\d]/g, '')) || 0;
+    const lt = (c) => c.lessonType || Sheets.lessonTypeOf(c);
+    const coachesOf = (c) => String(c.coach || '').split(/\s*,\s*/).filter(Boolean);
+    const dayDiff = (a, b) => Math.round((Date.parse(b + 'T00:00:00') - Date.parse(a + 'T00:00:00')) / 864e5);
+
+    // Fetch what is missing, once per page load: last month's tab and the schedule grids.
+    if (!rosterCache[prev]) loadRoster(prev); // no-op until the 회원 추이 cache knows that month's tabs
+    const needSched = [prev, month].filter((m) => !schedMonths().includes(m));
+    if (needSched.length && !schedLoading && !fcLoaded['s' + month] && scriptSource()) { fcLoaded['s' + month] = 1; loadSchedule(needSched); }
+
+    const cur = Store.list('customers').filter((c) => c.sheetSyncedAt && typeof c.sessionsLeft === 'number' && !c.sheetRemovedAt);
+    const before = (rosterCache[prev] && rosterCache[prev].rows) || [];
+    const groups = new Map();
+    const add = (c, from) => coachesOf(c).forEach((co) => {
+      if (coach && co !== coach) return;
+      const k = `${co}|${Sheets.personKey(labelOf('customers', c))}|${lt(c)}`;
+      const g = groups.get(k) || { key: k, coach: co, person: k.split('|')[1], lesson: lt(c), cur: [], prev: [] };
+      g[from].push(c); groups.set(k, g);
+    });
+    cur.forEach((c) => add(c, 'cur'));
+    before.forEach((c) => { if (typeof c.sessionsLeft === 'number') add(c, 'prev'); });
+
+    const bookings = schedBookings();
+    const horizon = {}; // coach → last booked date this month
+    bookings.forEach((b) => { if (b.date.startsWith(month) && (!horizon[b.coach] || b.date > horizon[b.coach])) horizon[b.coach] = b.date; });
+    const paceFrom = addDays(t, -7 * FC_PACE_WEEKS), activeFrom = addDays(t, -FC_ACTIVE_DAYS);
+
+    const paid = [], renewals = [], lapsed = [];
+    for (const g of groups.values()) {
+      g.cur.filter((c) => String(c.joined || '').startsWith(month)).forEach((c) => paid.push({ c, coach: g.coach, amount: money(c.payment), isNew: /신규/.test(c.registration || '') }));
+      const rows = g.cur.length ? g.cur : g.prev;
+      const fromTab = g.cur.length ? 'cur' : 'prev';
+      const paidRows = rows.filter((c) => c.joined);
+      const unpaid = rows.filter((c) => c.sessionsLeft > 0 && !c.joined);
+      const balance = paidRows.reduce((a, c) => a + Math.max(0, c.sessionsLeft), 0);
+      const latest = paidRows.slice().sort((a, b) => String(b.joined).localeCompare(String(a.joined)))[0] || rows[0];
+      const amount = money((unpaid[0] || latest).payment);
+      const mine = bookings.filter((b) => b.coach === g.coach && Sheets.personKey(b.name) === g.person && !!b.group === (g.lesson === '단체레슨'));
+      // Sessions this month's tab has not counted yet: from today (its 당월 진행 covers the days
+      // before); a member still on last month's tab has every booking of this month ahead.
+      const from = fromTab === 'cur' ? t : `${month}-01`;
+      const ahead = mine.filter((b) => b.date >= from && b.date <= monthEnd).map((b) => b.date).sort();
+      const pace = mine.filter((b) => b.date >= paceFrom && b.date < t).length / FC_PACE_WEEKS;
+      const lastBooked = horizon[g.coach] && horizon[g.coach] >= t ? horizon[g.coach] : addDays(t, -1);
+      const paceDays = Math.max(0, dayDiff(lastBooked, monthEnd));
+      const use = ahead.length + pace * paceDays / 7;
+      const recent = mine.some((b) => b.date >= activeFrom && b.date <= monthEnd);
+      const base = { g, name: labelOf('customers', latest), coach: g.coach, lesson: g.lesson, balance, ahead: ahead.length, pace, use, amount, fromTab };
+      if (unpaid.length) { renewals.push(Object.assign(base, { status: 'unpaid', when: '' })); continue; }
+      if (balance <= 0) {
+        if (recent) renewals.push(Object.assign(base, { status: 'zero', when: '' }));
+        else lapsed.push(base);
+        continue;
+      }
+      if (use < balance) continue;
+      // The day the balance runs out: the balance-th booking ahead, else extrapolated at pace.
+      const when = ahead.length >= balance ? ahead[balance - 1]
+        : addDays(lastBooked, Math.min(paceDays, Math.ceil((balance - ahead.length) / pace * 7)));
+      renewals.push(Object.assign(base, { status: 'runout', when }));
+    }
+    const order = ['unpaid', 'zero', 'runout'];
+    renewals.sort((a, b) => order.indexOf(a.status) - order.indexOf(b.status) || String(a.when).localeCompare(String(b.when)) || a.coach.localeCompare(b.coach, 'ko'));
+
+    // 신규: average 신규매출 of the last 6 finished months in the books.
+    const hist = ((historyCache && historyCache.months) || []).filter((r) => (!coach || r.coach === coach) && r.month < month && r.month >= ymAdd(month, -6));
+    const histMonths = new Set(hist.map((r) => r.month)).size;
+    const newAvg = histMonths ? hist.reduce((a, r) => a + (r.revNew || 0), 0) / histMonths : 0;
+    const paidSum = paid.reduce((a, p) => a + p.amount, 0);
+    const paidNew = paid.filter((p) => p.isNew).reduce((a, p) => a + p.amount, 0);
+    const expectedNew = Math.max(0, newAvg - paidNew);
+    const rate = state.fcRate == null ? 0.8 : state.fcRate;
+    const renewAll = renewals.reduce((a, r) => a + r.amount, 0);
+    const byCoach = {};
+    const bc = (co) => byCoach[co] || (byCoach[co] = { coach: co, paid: 0, renew: 0, n: 0, newAvg: 0, paidNew: 0 });
+    paid.forEach((p) => { bc(p.coach).paid += p.amount; if (p.isNew) bc(p.coach).paidNew += p.amount; });
+    renewals.forEach((r) => { bc(r.coach).renew += r.amount; bc(r.coach).n++; });
+    hist.forEach((r) => { bc(r.coach).newAvg += (r.revNew || 0) / histMonths; });
+    return {
+      month, prev, t, monthEnd, daysLeft: dayDiff(t, monthEnd) + 1, paid, paidSum, renewals, lapsed, renewAll, rate,
+      renewExp: renewAll * rate, newAvg, paidNew, expectedNew, total: paidSum + renewAll * rate + expectedNew,
+      high: paidSum + renewAll + expectedNew, histMonths,
+      coaches: Object.values(byCoach).sort((a, b) => a.coach.localeCompare(b.coach, 'ko')),
+      waiting: {
+        roster: rosterCache[prev] ? rosterCache[prev].loading : rosterMonths().includes(prev) && !!scriptSource(),
+        rosterErr: rosterCache[prev] && rosterCache[prev].errors && rosterCache[prev].errors.join(' · '),
+        sched: [prev, month].filter((m) => !schedMonths().includes(m)),
+        horizon,
+      },
+    };
+  }
+
+  function forecastPanel() {
+    loadMemberHistory();
+    const coach = state.revCoach || '';
+    const F = forecastData(coach);
+    const rate = F.rate, pct = `${Math.round(rate * 100)}%`;
+    const card = (n, l, sub) => `<div class="card"><div class="num" style="font-size:28px">${n}</div><div class="label">${l}</div>${sub ? `<div class="muted-note" style="margin-top:4px">${sub}</div>` : ''}</div>`;
+    const rateBtn = (v) => `<button class="chip ${Math.abs(rate - v) < 1e-9 ? 'on' : ''}" data-fc-rate="${v}">${Math.round(v * 100)}%</button>`;
+    const coaches = [...new Set(Store.list('customers').filter((c) => c.sheetSyncedAt && typeof c.sessionsLeft === 'number').flatMap((c) => String(c.coach || '').split(/\s*,\s*/)).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'ko'));
+    const coachBtn = (v, l) => `<button class="chip ${coach === v ? 'on' : ''}" data-rev-coach="${esc(v)}">${esc(l)}</button>`;
+    const histRows = (historyCache && historyCache.months) || [];
+    const series = revenueSeries(histRows, coach);
+    const at = (m) => { const p = series.find((q) => q.m === m); return p ? p.revenue : null; };
+    const lastM = at(F.prev), yearAgo = at(ymAdd(F.month, -12));
+    const bookNow = at(F.month); // the books' own 개인매출 for this month so far
+    const W = F.waiting;
+    const notes = [];
+    if (W.roster) notes.push(`${F.prev} 명부 읽는 중… (이번 달 탭에 아직 없는 회원은 지난달 잔여 세션으로 계산합니다)`);
+    if (W.rosterErr) notes.push(`<span style="color:var(--bad)">${esc(W.rosterErr)}</span>`);
+    if (W.sched.length) notes.push(schedLoading ? `스케줄 ${esc(schedLoading)} 읽는 중… (1분 정도 걸립니다)` : `스케줄 ${esc(W.sched.join(', '))}을(를) 아직 읽지 않아 예약이 빠져 있습니다. <button class="chip" id="btn-fc-sched">스케줄 불러오기</button>`);
+    if (schedError) notes.push(`<span style="color:var(--bad)">스케줄을 불러오지 못했습니다: ${esc(schedError)}</span>`);
+    const statusPill = (r) => (r.status === 'unpaid' ? '<span class="pill warn">결제 대기 (등록일자 없음)</span>'
+      : r.status === 'zero' ? '<span class="pill bad">잔여 0 · 아직 재등록 안 함</span>'
+      : `<span class="pill info">${esc(r.when.slice(5).replace('-', '/'))} 소진 예상</span>`);
+    const fmtPace = (p) => (p ? `${p.toFixed(1)}회/주` : '—');
+    const horizonNote = Object.entries(W.horizon).filter(([c]) => !coach || c === coach).map(([c, d]) => `${esc(c)} ${d.slice(5).replace('-', '/')}`).join(' · ');
+    return `<div class="panel chart-panel">
+      <div class="chart-head">
+        <h2>이번 달 매출 예측 <span class="muted-note">${F.month.replace('-', '년 ')}월 · ${F.t.slice(5).replace('-', '/')} 기준 · 남은 ${F.daysLeft}일${coach ? ` · ${esc(coach)}` : ''}</span></h2>
+        <div class="chips"><span class="muted-note">재등록률</span>${[1, 0.9, 0.8, 0.7, 0.6].map(rateBtn).join('')}</div>
+      </div>
+      ${coaches.length > 1 ? `<div class="chips coach-chips"><span class="muted-note">담당강사</span>${coachBtn('', '전체')}${coaches.map((c) => coachBtn(c, c)).join('')}</div>` : ''}
+      ${notes.length ? `<p class="chart-note">${notes.join('<br>')}</p>` : ''}
+      <div class="cards">
+        ${card(wonShort(F.total), '예상 매출', `범위 ${wonShort(F.paidSum)} ~ ${wonShort(F.high)}`)}
+        ${card(wonShort(F.paidSum), '이미 결제', `${F.paid.length}건${bookNow != null ? ` · 장부 개인매출 ${wonShort(bookNow)}` : ''}`)}
+        ${card(wonShort(F.renewExp), `재등록 예상 (${pct})`, `${F.renewals.length}명 · 전원 재등록 시 ${wonShort(F.renewAll)}`)}
+        ${card(wonShort(F.expectedNew), '신규 예상', `최근 ${F.histMonths}개월 평균 ${wonShort(F.newAvg)}${F.paidNew ? ` − 이미 결제 ${wonShort(F.paidNew)}` : ''}`)}
+      </div>
+      <p class="chart-note" style="margin-top:-8px">지난달 실적 ${lastM == null ? '—' : `${wonFull(lastM)} (예상과의 차이 ${wonDiff(F.total, lastM)})`} · 전년 동월 ${yearAgo == null ? '—' : `${wonFull(yearAgo)} (예상과의 차이 ${wonDiff(F.total, yearAgo)})`}</p>
+      ${!coach && F.coaches.length > 1 ? `<div class="table-wrap" style="margin-bottom:14px"><table><thead><tr><th>담당강사</th><th>이미 결제</th><th>재등록 대상</th><th>재등록 예상 (${pct})</th><th>신규 예상</th><th>예상 매출</th><th>지난달 실적</th></tr></thead><tbody>
+        ${F.coaches.map((c) => {
+          const nw = Math.max(0, c.newAvg - c.paidNew);
+          const prevC = revenueSeries(histRows, c.coach).find((p) => p.m === F.prev);
+          return `<tr><td>${esc(c.coach)}</td><td>${wonFull(c.paid)}</td><td>${c.n}명</td><td>${wonFull(c.renew * rate)}</td><td>${wonFull(nw)}</td><td><b>${wonFull(c.paid + c.renew * rate + nw)}</b></td><td>${prevC ? wonFull(prevC.revenue) : '—'}</td></tr>`;
+        }).join('')}
+      </tbody></table></div>` : ''}
+      <h3 class="chart-title">이번 달 재등록 예상 회원 <span>${F.renewals.length}명 · 결제 대기 → 잔여 0 → 소진 예상일 순</span></h3>
+      ${F.renewals.length ? `<div class="table-wrap"><table><thead><tr><th>회원명</th><th>담당강사</th><th>레슨</th><th>상태</th><th>잔여 세션</th><th>이번 달 남은 예약</th><th>최근 ${FC_PACE_WEEKS}주 페이스</th><th>예상 금액</th></tr></thead><tbody>
+        ${F.renewals.map((r) => `<tr><td><strong>${esc(r.name)}</strong>${r.fromTab === 'prev' ? ' <span class="muted-note" title="이번 달 탭에 아직 없어 지난달 탭의 잔여 세션으로 계산">(지난달 탭)</span>' : ''}</td><td>${esc(r.coach)}</td><td>${esc(r.lesson)}</td><td>${statusPill(r)}</td><td>${r.balance}</td><td>${r.ahead}</td><td>${fmtPace(r.pace)}</td><td>${r.amount ? wonFull(r.amount) : '<span class="muted-note">결제 금액 없음</span>'}</td></tr>`).join('')}
+      </tbody></table></div>` : '<p class="empty">이번 달 안에 잔여 세션이 끝날 회원이 없습니다.</p>'}
+      ${F.paid.length ? `<details class="chart-table"><summary>이번 달 이미 결제 (${F.paid.length}건 · ${wonFull(F.paidSum)})</summary>
+        <div class="table-wrap"><table><thead><tr><th>회원명</th><th>담당강사</th><th>등록일자</th><th>등록분류</th><th>등록회수</th><th>결제 금액</th></tr></thead><tbody>
+        ${F.paid.slice().sort((a, b) => String(a.c.joined).localeCompare(String(b.c.joined))).map((p) => `<tr><td>${esc(labelOf('customers', p.c))}</td><td>${esc(p.coach)}</td><td>${esc(p.c.joined)}</td><td>${esc(p.c.registration || '')}</td><td>${p.c.sessionsTotal ?? ''}</td><td>${wonFull(p.amount)}</td></tr>`).join('')}
+        </tbody></table></div></details>` : ''}
+      ${F.lapsed.length ? `<details class="chart-table"><summary>잔여 0인데 최근 ${FC_ACTIVE_DAYS}일 예약이 없는 회원 ${F.lapsed.length}명 — 예측에서 뺐습니다</summary>
+        <p class="muted-note">${F.lapsed.map((r) => `${esc(r.name)} (${esc(r.coach)})`).join(' · ')}</p></details>` : ''}
+      <p class="chart-note">개인매출은 그 달 등록일자로 들어온 결제 금액의 합이라, <b>예상 매출 = 이미 결제 + 재등록 예상 × 재등록률 + 신규 예상</b>으로 계산합니다.
+        회원마다 잔여 세션을 이번 달 스케줄(N월S)의 남은 예약과 비교하고, 코치가 예약을 채워 둔 날짜${horizonNote ? ` (${horizonNote})` : ''} 이후는 최근 ${FC_PACE_WEEKS}주 예약 페이스로 채웁니다.
+        이번 달 안에 0이 되는 회원, 이미 0인데 최근 ${FC_ACTIVE_DAYS}일 안에 예약이 있는 회원, 등록일자 없이 패키지가 준비된 회원(결제 대기)은 가장 최근 결제 금액으로 다시 등록한다고 봅니다.
+        범위의 아래는 이미 결제한 금액, 위는 전원 재등록입니다. 잔여 세션은 마지막 Sync 기준이라, 장부의 당월 진행 세션이 늦게 입력되면 소진이 늦게 잡힙니다.</p>
+    </div>`;
+  }
+
   // Year over year for 개인매출: one line per year across 1월–12월, following the 담당강사
   // filter of 개인매출 추이; the headline compares the year to date with the same months last year.
   function revenueYoyPanel() {
@@ -1974,7 +2140,7 @@
       schedError = err.message || String(err);
     } finally {
       schedLoading = '';
-      if (state.view === 'schedule' || state.view === 'dashboard') render();
+      if (state.view === 'schedule' || state.view === 'dashboard' || state.view === 'revenue') render();
     }
   }
 
@@ -2308,68 +2474,6 @@
     });
   }
 
-  /** One month as a Monday-first calendar; byDate maps 'YYYY-MM-DD' → that day's bookings. */
-  function monthCalHtml(m, byDate, title) {
-    const t = today();
-    const lead = (new Date(`${m}-01T00:00:00`).getDay() + 6) % 7;
-    const days = new Date(Number(m.slice(0, 4)), Number(m.slice(5, 7)), 0).getDate();
-    const cells = [];
-    for (let i = 0; i < lead; i++) cells.push('<div class="cal-cell empty"></div>');
-    for (let d = 1; d <= days; d++) {
-      const date = `${m}-${('0' + d).slice(-2)}`;
-      const got = byDate.get(date) || [];
-      cells.push(`<div class="cal-cell${got.length ? ' on' : ''}${date === t ? ' today' : ''}">
-        <div class="cal-day">${d}</div>
-        ${got.map((b) => `<div class="cal-time" title="${esc(b.coach)}${b.group ? ' · 단체' : ''}">${esc(b.time)}</div>`).join('')}</div>`);
-    }
-    return `<div class="cal-month">${title}<div class="cal-grid">${WEEKDAYS.map((d) => `<div class="cal-head">${d}</div>`).join('')}${cells.join('')}</div></div>`;
-  }
-
-  /**
-   * Member dialog → 출석: the days this person was on a coach's schedule grid in one month
-   * (matched by personKey, so 'Augustus1' / '김무건(단체)' spellings count). Months not in the
-   * schedule cache are read on demand (slow, ~1 min); the dialog redraws when they arrive.
-   */
-  async function drawAttendance(rec, month) {
-    const box = $('#att-box');
-    if (!box) return;
-    const key = Sheets.personKey(labelOf('customers', rec));
-    const ym = (m) => `${m.slice(0, 4)}년 ${Number(m.slice(5, 7))}월`;
-    const nav = `<span style="display:inline-flex;gap:4px;margin-left:auto">
-      <button type="button" class="ghost" data-att="${ymAdd(month, -1)}" title="이전 달">‹</button>
-      <button type="button" class="ghost" data-att="${today().slice(0, 7)}">이번 달</button>
-      <button type="button" class="ghost" data-att="${ymAdd(month, 1)}" title="다음 달">›</button></span>`;
-    const head = (extra) => `<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px"><strong>출석 · ${ym(month)}</strong>${extra || ''}${nav}</div>`;
-    const wire = () => box.querySelectorAll('[data-att]').forEach((b) => { b.onclick = () => drawAttendance(rec, b.dataset.att); });
-    box.dataset.month = month;
-
-    if (!schedMonths().includes(month)) {
-      if (!scriptSource()) { box.innerHTML = head() + '<p class="muted-note">스케줄 시트에 연결되어 있지 않습니다.</p><div style="border-top:1px solid var(--line);margin:10px 0 0"></div>'; wire(); return; }
-      box.innerHTML = head() + `<p class="muted-note">코치 스케줄(${esc(month)}) 읽는 중… 장부를 여는 데 30–60초 걸립니다.${schedError ? ` <span style="color:var(--bad)">${esc(schedError)}</span>` : ''}</p><div style="border-top:1px solid var(--line);margin:10px 0 0"></div>`;
-      wire();
-      if (schedLoading) { setTimeout(() => { if ($('#att-box') === box && box.dataset.month === month && dlg.open) drawAttendance(rec, month); }, 3000); return; }
-      await loadSchedule([month]);
-      if ($('#att-box') === box && box.dataset.month === month && dlg.open && schedMonths().includes(month)) drawAttendance(rec, month);
-      else if ($('#att-box') === box && box.dataset.month === month && schedError) box.querySelector('.muted-note').innerHTML = `읽지 못했습니다: <span style="color:var(--bad)">${esc(schedError)}</span>`;
-      return;
-    }
-
-    const mine = schedBookings()
-      .filter((b) => String(b.date).slice(0, 7) === month && key && Sheets.personKey(b.name) === key)
-      .sort((a, b) => a.date.localeCompare(b.date) || a.time.localeCompare(b.time));
-    const byDate = new Map();
-    for (const b of mine) (byDate.get(b.date) || byDate.set(b.date, []).get(b.date)).push(b);
-    const dates = Array.from(byDate.keys());
-    const coaches = Array.from(new Set(mine.map((b) => b.coach)));
-    const sum = `<span class="pill">${dates.length}일 · ${mine.length}회</span>`;
-    const list = dates.length
-      ? `<div style="font-size:12px;color:var(--muted);margin-top:6px">${dates.map((d) => `${Number(d.slice(5, 7))}/${Number(d.slice(8, 10))}(${WEEKDAYS[(new Date(d + 'T00:00:00').getDay() + 6) % 7]})`).join(' · ')}${coaches.length ? ` — 강사 ${esc(coaches.join(', '))}` : ''}</div>`
-      : '<p class="muted-note" style="margin:6px 0 0">이 달 스케줄에 이름이 없습니다.</p>';
-    box.innerHTML = head(sum) + monthCalHtml(month, byDate, '') + list
-      + `<div style="font-size:11px;color:var(--muted);margin-top:4px">코치 스케줄 시트(${esc(month)} · N월S 탭)에 이름이 적힌 날 — 예약 기준이며 노쇼는 구분하지 못합니다.</div><div style="border-top:1px solid var(--line);margin:10px 0 0"></div>`;
-    wire();
-  }
-
   /**
    * A member's own calendar: every month of the range they booked in, the booked days
    * marked with the times. Opened by clicking a row of the 회원별 table.
@@ -2385,7 +2489,25 @@
     const times = {};
     mine.forEach((b) => { times[b.time] = (times[b.time] || 0) + 1; });
     const topTimes = Object.entries(times).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).slice(0, 5);
-    const cal = (m) => monthCalHtml(m, byDate, `<h3>${Number(m.slice(5, 7))}월 <span class="pill">${mine.filter((b) => b.date.slice(0, 7) === m).length}회</span></h3>`);
+    const t = today();
+
+    const cal = (m) => {
+      const first = `${m}-01`;
+      const lead = (new Date(first + 'T00:00:00').getDay() + 6) % 7; // Monday-based
+      const days = new Date(Number(m.slice(0, 4)), Number(m.slice(5, 7)), 0).getDate();
+      const cells = [];
+      for (let i = 0; i < lead; i++) cells.push('<div class="cal-cell empty"></div>');
+      for (let d = 1; d <= days; d++) {
+        const date = `${m}-${('0' + d).slice(-2)}`;
+        const got = byDate.get(date) || [];
+        cells.push(`<div class="cal-cell${got.length ? ' on' : ''}${date === t ? ' today' : ''}">
+          <div class="cal-day">${d}</div>
+          ${got.map((b) => `<div class="cal-time" title="${esc(b.coach)}${b.group ? ' · 단체' : ''}">${esc(b.time)}</div>`).join('')}</div>`);
+      }
+      const inMonth = mine.filter((b) => b.date.slice(0, 7) === m).length;
+      return `<div class="cal-month"><h3>${Number(m.slice(5, 7))}월 <span class="pill">${inMonth}회</span></h3>
+        <div class="cal-grid">${WEEKDAYS.map((d) => `<div class="cal-head">${d}</div>`).join('')}${cells.join('')}</div></div>`;
+    };
 
     $('#cal-title').textContent = row.name;
     $('#cal-sum').innerHTML = `${esc(schedScope().label)} · 예약 <strong>${mine.length}회</strong> · 개인 ${mine.filter((b) => !b.group).length} · 단체 ${mine.filter((b) => b.group).length} · 강사 ${esc(row.coachList)}`
@@ -2596,7 +2718,9 @@
 
   const views = {
     revenue() {
-      return head('Revenue') + revenuePanel() + revenueYoyPanel();
+      let fc = '';
+      try { fc = forecastPanel(); } catch (err) { console.error(err); fc = `<div class="panel"><p class="empty">매출 예측을 계산하지 못했습니다: ${esc(err.message || err)}</p></div>`; }
+      return head('Revenue') + fc + revenuePanel() + revenueYoyPanel();
     },
     schedule() {
       return schedulePanel();
@@ -3268,6 +3392,10 @@
     viewEl.querySelectorAll('[data-rev-range]').forEach((el) => {
       el.onclick = () => { const v = el.dataset.revRange; state.revMonths = v === 'all' ? 'all' : Number(v); render(); };
     });
+    viewEl.querySelectorAll('[data-fc-rate]').forEach((el) => {
+      el.onclick = () => { state.fcRate = Number(el.dataset.fcRate); render(); };
+    });
+    { const b = viewEl.querySelector('#btn-fc-sched'); if (b) b.onclick = () => { const m = ymd(new Date()).slice(0, 7); loadSchedule([ymAdd(m, -1), m]); }; }
     viewEl.querySelectorAll('[data-rev-coach]').forEach((el) => {
       el.onclick = () => { state.revCoach = el.dataset.revCoach; render(); };
     });
