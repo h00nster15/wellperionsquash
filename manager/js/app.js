@@ -1878,8 +1878,12 @@
 
     // Fetch what is missing, once per page load: last month's tab and the schedule grids.
     if (!rosterCache[prev]) loadRoster(prev); // no-op until the 회원 추이 cache knows that month's tabs
-    const needSched = [prev, month].filter((m) => !schedMonths().includes(m));
-    if (needSched.length && !schedLoading && !fcLoaded['s' + month] && scriptSource()) { fcLoaded['s' + month] = 1; loadSchedule(needSched); }
+    // Re-read a grid cached before it was finished: last month if read before this month began,
+    // this month if read more than 6 hours ago (coaches keep booking ahead).
+    const readAt = (schedCache && schedCache.readAt) || {};
+    const staleAfter = { [prev]: new Date(`${month}-01T00:00:00`).toISOString(), [month]: new Date(Date.now() - 6 * 36e5).toISOString() };
+    const needSched = [prev, month].filter((m) => !schedMonths().includes(m) || !readAt[m] || readAt[m] < staleAfter[m]);
+    if (needSched.length && !schedLoading && !fcLoaded['s' + month] && scriptSource()) { fcLoaded['s' + month] = 1; loadSchedule(needSched, true); }
 
     const cur = Store.list('customers').filter((c) => c.sheetSyncedAt && typeof c.sessionsLeft === 'number' && !c.sheetRemovedAt);
     const before = (rosterCache[prev] && rosterCache[prev].rows) || [];
@@ -1956,7 +1960,7 @@
       waiting: {
         roster: rosterCache[prev] ? rosterCache[prev].loading : rosterMonths().includes(prev) && !!scriptSource(),
         rosterErr: rosterCache[prev] && rosterCache[prev].errors && rosterCache[prev].errors.join(' · '),
-        sched: [prev, month].filter((m) => !schedMonths().includes(m)),
+        sched: needSched,
         horizon,
       },
     };
@@ -2127,10 +2131,14 @@
       const kept = schedBookings().filter((b) => !want.includes(String(b.date).slice(0, 7)));
       const scopes = Object.assign({}, schedScopes());
       for (const m of want) scopes[m] = j.scope === 'all' ? 'all' : 'current';
+      // When each month was last read: a month read while it was still running misses later bookings.
+      const readAt = Object.assign({}, schedCache && schedCache.readAt);
+      for (const m of want) readAt[m] = new Date().toISOString();
       schedCache = {
         at: new Date().toISOString(),
         months: schedMonths().filter((m) => !want.includes(m)).concat(want).sort(),
         scopes,
+        readAt,
         coaches: j.coaches || [],
         missing: j.missing || [],
         bookings: kept.concat(j.bookings || []),
