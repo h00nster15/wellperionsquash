@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>Swing Lab — squash video analysis</title>
+  <meta name="theme-color" content="#0b1220" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Swing Lab" />
+  <link rel="manifest" href="./manifest.webmanifest" />
+  <link rel="icon" href="./icons/icon.svg" type="image/svg+xml" />
+  <link rel="apple-touch-icon" href="./icons/apple-touch-icon.png" />
+  <script type="module" crossorigin src="./assets/main-D1IylB5D.js"></script>
+  <link rel="modulepreload" crossorigin href="./assets/video-Cr9hFzmH.js">
+  <link rel="stylesheet" crossorigin href="./assets/video-DBSMkbzP.css">
+</head>
+<body>
+  <header class="top">
+    <div class="brand"><span class="logo">◎</span> Swing Lab <small>squash video analysis</small></div>
+    <nav class="tabs" role="tablist">
+      <button role="tab" data-tab="swing" aria-selected="true">Swing</button>
+      <button role="tab" data-tab="movement" aria-selected="false">Movement</button>
+      <button role="tab" data-tab="rallies" aria-selected="false">Rallies</button>
+    </nav>
+    <a class="navlink" href="./label.html" style="margin-left:auto">Ball labelling →</a>
+    <div class="settings" style="margin-left:0">
+      <label>Hand <select id="hand"><option value="right">Right-handed</option><option value="left">Left-handed</option></select></label>
+    </div>
+  </header>
+
+  <main class="layout">
+    <section class="videos">
+      <div class="stages" id="stages">
+        <div class="clip" id="clip-main">
+          <div class="clip-head"><span class="clip-title">Video</span><span class="clip-name"></span></div>
+          <div class="drop" data-clip="main">
+            <p class="desk"><b>Drop a video here</b> or <label class="link">choose a file<input type="file" accept="video/*" hidden /></label></p>
+            <p class="touch"><label class="btn big">Choose a video<input type="file" accept="video/*" hidden /></label> <label class="btn big primary">● Record<input type="file" accept="video/*" capture="environment" hidden /></label></p>
+            <p class="hint">Swing: film side-on or front-on, whole body in frame, 60 fps+ if you can.<br />Movement &amp; rallies: a fixed camera high behind the back wall.</p>
+          </div>
+          <div class="stage" hidden><video playsinline muted preload="auto"></video><canvas class="overlay"></canvas></div>
+          <div class="analyze" hidden>
+            <label>Detail <select class="fps"><option value="auto">Auto</option><option>10</option><option>15</option><option>30</option><option>60</option></select> frames/s</label>
+            <label>Model <select class="model"><option value="full">Accurate</option><option value="lite">Fast</option></select></label>
+            <button class="primary run">Analyse</button>
+            <button class="cancel" hidden>Cancel</button>
+            <div class="progress" hidden><div></div></div>
+            <span class="status"></span>
+          </div>
+        </div>
+        <div class="clip ref" id="clip-ref" hidden>
+          <div class="clip-head"><span class="clip-title">Reference swing</span><span class="clip-name"></span><button class="x close-ref" title="Remove reference">✕</button></div>
+          <div class="drop" data-clip="ref">
+            <p class="desk"><b>Drop a coach / pro swing</b> or <label class="link">choose a file<input type="file" accept="video/*" hidden /></label></p>
+            <p class="touch"><label class="btn big">Choose a coach / pro swing<input type="file" accept="video/*" hidden /></label></p>
+            <p class="hint">It plays in step with the main video, lined up at contact.</p>
+          </div>
+          <div class="stage" hidden><video playsinline muted preload="auto"></video><canvas class="overlay"></canvas></div>
+          <div class="analyze" hidden>
+            <label>Detail <select class="fps"><option value="auto">Auto</option><option>30</option><option>60</option></select> frames/s</label>
+            <label>Model <select class="model"><option value="full">Accurate</option><option value="lite">Fast</option></select></label>
+            <button class="primary run">Analyse</button>
+            <button class="cancel" hidden>Cancel</button>
+            <div class="progress" hidden><div></div></div>
+            <span class="status"></span>
+          </div>
+          <div class="ref-pick"></div>
+        </div>
+      </div>
+
+      <div class="transport" id="transport" hidden>
+        <div class="tbtns"><button id="play" class="icon" title="Play / pause (space)">▶</button>
+        <button id="back" class="icon" title="Previous frame (←)">⏮</button>
+        <button id="fwd" class="icon" title="Next frame (→)">⏭</button>
+        <select id="speed" title="Playback speed"><option value="0.1">0.1×</option><option value="0.25">0.25×</option><option value="0.5">0.5×</option><option value="1" selected>1×</option></select></div>
+        <input id="scrub" type="range" min="0" max="1" step="0.001" value="0" />
+        <span id="time" class="mono">0:00.0</span>
+      </div>
+    </section>
+
+    <aside class="panel">
+      <div class="tab-body" data-body="swing"></div>
+      <div class="tab-body" data-body="movement" hidden></div>
+      <div class="tab-body" data-body="rallies" hidden></div>
+    </aside>
+  </main>
+</body>
+</html>
